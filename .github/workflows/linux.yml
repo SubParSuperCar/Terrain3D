@@ -4,13 +4,13 @@ on: [ workflow_call, workflow_dispatch ]
 jobs:
   build:
     name: 🐧 Linux ${{ matrix.arch }} ${{ matrix.target }}
-    # Keep previous LTS for lower GLIBC to increase portability of Linux builds.
-    runs-on: ubuntu-22.04
+    # Keep previous LTS for lower GLIBC to increase portability of Linux builds. Arm64 builds natively on Arm runners.
+    runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-22.04-arm' || 'ubuntu-22.04' }}
     timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
-        arch: [x86_64]
+        arch: [x86_64, arm64]
         target: [debug, release]
         include:
           - platform: linux

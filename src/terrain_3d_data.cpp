@@ -770,6 +770,89 @@ real_t Terrain3DData::get_modified_height(const Vector2i &p_vgrid) const {
 	return height;
 }
 
+// Expects a rect on the descaled vertex grid
+// Returns modified heights for every vertex in the rect, in rows: index = z * width + x, relative to
+// the rect position. Holes and vertices outside of regions are NAN. Faster than calling
+// get_modified_height() for each vertex, eg. for building collision shapes: the material is read
+// once, and each region's maps whole.
+PackedRealArray Terrain3DData::get_modified_heights(const Rect2i &p_vgrid_rect) const {
+	PackedRealArray heights;
+	if (p_vgrid_rect.size.x <= 0 || p_vgrid_rect.size.y <= 0) {
+		return heights;
+	}
+	const int width = p_vgrid_rect.size.x;
+	heights.resize(width * p_vgrid_rect.size.y);
+	real_t *heights_ptr = heights.ptrw();
+
+	bool blend = false;
+	real_t ground_level = 0.f;
+	real_t region_blend = 0.f;
+	const Ref<Terrain3DMaterial> material = _terrain->get_material();
+	if (material.is_valid()) {
+		const Terrain3DMaterial::WorldBackground bg_mode = material->get_world_background();
+		if (bg_mode == Terrain3DMaterial::WorldBackground::FLAT || bg_mode == Terrain3DMaterial::WorldBackground::NOISE) {
+			Variant var_gl = material->get("ground_level");
+			Variant var_rb = material->get("region_blend");
+			if (var_gl.get_type() != Variant::NIL && var_rb.get_type() != Variant::NIL) {
+				blend = true;
+				ground_level = var_gl;
+				region_blend = var_rb;
+			}
+		}
+	}
+	const real_t region_texel_size = 1.f / real_t(_region_size);
+
+	const Vector2i begin = p_vgrid_rect.position;
+	const Vector2i loc_begin = V2I_DIVIDE_FLOOR(begin, _region_size);
+	const Vector2i last = p_vgrid_rect.get_end() - Vector2i(1, 1);
+	const Vector2i loc_end = V2I_DIVIDE_FLOOR(last, _region_size);
+	// Fill one region at a time
+	for (int loc_z = loc_begin.y; loc_z <= loc_end.y; loc_z++) {
+		for (int loc_x = loc_begin.x; loc_x <= loc_end.x; loc_x++) {
+			const Vector2i region_loc = Vector2i(loc_x, loc_z);
+			const Vector2i region_origin = region_loc * _region_size;
+			const Rect2i area = Rect2i(region_origin, V2I(_region_size)).intersection(p_vgrid_rect);
+			const Terrain3DRegion *region = get_region_ptr(region_loc);
+			const bool exists = region && !region->is_deleted();
+			const Image *height_map = exists ? region->get_map_ptr(TYPE_HEIGHT) : nullptr;
+			const Image *control_map = exists ? region->get_map_ptr(TYPE_CONTROL) : nullptr;
+			// Maps in the standard formats are read whole; others fall back to per-vertex reads
+			const bool direct = height_map && control_map &&
+					height_map->get_format() == Image::FORMAT_RF && control_map->get_format() == Image::FORMAT_RF &&
+					height_map->get_width() == _region_size && control_map->get_width() == _region_size;
+			const PackedByteArray height_bytes = direct ? height_map->get_data() : PackedByteArray();
+			const PackedByteArray control_bytes = direct ? control_map->get_data() : PackedByteArray();
+			const float *height_px = direct ? reinterpret_cast<const float *>(height_bytes.ptr()) : nullptr;
+			const float *control_px = direct ? reinterpret_cast<const float *>(control_bytes.ptr()) : nullptr;
+			for (int z = area.position.y; z < area.get_end().y; z++) {
+				real_t *row = heights_ptr + (z - begin.y) * width - begin.x;
+				for (int x = area.position.x; x < area.get_end().x; x++) {
+					if (!exists) {
+						row[x] = NAN;
+						continue;
+					}
+					if (!direct) {
+						row[x] = get_modified_height(Vector2i(x, z));
+						continue;
+					}
+					const int pixel = (z - region_origin.y) * _region_size + (x - region_origin.x);
+					if (is_hole(control_px[pixel])) {
+						row[x] = NAN;
+						continue;
+					}
+					real_t height = height_px[pixel];
+					if (blend) {
+						const Vector2 uv2 = Vector2(x, z) * region_texel_size;
+						height = Math::lerp(height, ground_level, smoothstep(0.f, 1.f, get_region_blend(uv2, region_blend)));
+					}
+					row[x] = height;
+				}
+			}
+		}
+	}
+	return heights;
+}
+
 real_t Terrain3DData::get_region_blend(const Vector2 &p_uv2) const {
 	const Ref<Terrain3DMaterial> material = _terrain->get_material();
 	if (!material.is_valid()) {
@@ -779,8 +862,10 @@ real_t Terrain3DData::get_region_blend(const Vector2 &p_uv2) const {
 	if (var_rb.get_type() == Variant::NIL) {
 		return 0.f;
 	}
-	const real_t region_blend = var_rb;
+	return get_region_blend(p_uv2, var_rb);
+}
 
+real_t Terrain3DData::get_region_blend(const Vector2 &p_uv2, const real_t p_region_blend) const {
 	auto check_region = [&](const Vector2 &uv2) -> real_t {
 		int idx = get_region_map_index(Vector2i(Math::floor(uv2.x), Math::floor(uv2.y)));
 		return (idx >= 0 && _region_map[idx] > 0) ? 1.f : 0.f;
@@ -794,7 +879,12 @@ real_t Terrain3DData::get_region_blend(const Vector2 &p_uv2) const {
 	real_t c = check_region(uv2 + Vector2(1.0f, 0.0f));
 	real_t d = check_region(uv2 + Vector2(0.0f, 0.0f));
 
-	real_t blend_factor = 2.0f + 126.0f * (1.0f - region_blend);
+	// Blending equal corners gives that value whatever the weights, so skip computing them
+	if (a == b && b == c && c == d) {
+		return (1.f - a) * 2.f;
+	}
+
+	real_t blend_factor = 2.0f + 126.0f * (1.0f - p_region_blend);
 	Vector2 f = Vector2(uv2.x - Math::floor(uv2.x), uv2.y - Math::floor(uv2.y));
 	f.x = Math::clamp(f.x, real_t(1e-8f), real_t(1.0f - 1e-8f));
 	f.y = Math::clamp(f.y, real_t(1e-8f), real_t(1.0f - 1e-8f));
